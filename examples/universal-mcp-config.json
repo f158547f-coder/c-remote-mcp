@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "c-remote": {
+      "command": "node",
+      "args": [
+        "C:/c-remote-mcp/mcp-proxy/c-remote-mcp.mjs",
+        "run"
+      ]
+    }
+  }
+}

@@ -1,0 +1,17 @@
+MIT License
+
+Copyright (c) 2026 Multipoint LLC (ООО «Мультипоинт»)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of the documentation and configuration examples in this repository, to deal
+in them without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+Note: This MIT license applies ONLY to the public documentation, manifests,
+and configuration examples in this repository. The c-remote desktop clients,
+MCP proxy binaries/scripts, and server software are proprietary commercial
+software governed by the c-remote licence terms at https://c-remote.com/legal.
