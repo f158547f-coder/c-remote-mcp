@@ -2,10 +2,10 @@
 
 [![Website Global](https://img.shields.io/badge/Global-c--remote.com-e11d48?style=flat-square)](https://c-remote.com)
 [![Website RU](https://img.shields.io/badge/RU-c--remote.ru-2563eb?style=flat-square)](https://c-remote.ru)
-[![Release](https://img.shields.io/badge/Release-v3.1.25-10b981?style=flat-square)](https://c-remote.com/download)
+[![Release](https://img.shields.io/badge/Release-v3.1.31-10b981?style=flat-square)](https://c-remote.com/download)
 [![MCP](https://img.shields.io/badge/MCP-9_Tools-6366f1?style=flat-square)](https://c-remote.com/ai-agent)
 
-> **Sub-1 MB native Zero-Relay P2P remote desktop for Windows and Linux** with lossless display, tabbed multi-session UI, multi-monitor selection, WASAPI system audio, resumable files, clipboard recovery, **one-command MCP server for AI agents** (Claude Code, Codex, Antigravity, Kimi), and **built-in Sber GigaChat, Yandex Cloud AI (YandexGPT), OpenRouter & Ollama** support.
+> **Sub-1 MB native Zero-Relay P2P remote desktop for Windows and Linux** with lossless display, tabbed multi-session UI, multi-monitor selection, WASAPI system audio, resumable files, clipboard recovery, silent SHA-256 auto-updates, automatic Windows Firewall rules, RTT-paced UDP media, **one-command MCP server for AI agents** (Claude Code, Codex, Antigravity, Kimi), and **built-in resumable AI agent** with **Sber GigaChat, Yandex Cloud AI (YandexGPT), OpenRouter & Ollama** support.
 >
 > *This repository contains official public documentation, MCP client configuration templates, and SDK integration examples. The core c-remote client and coordination server are proprietary commercial software (free for personal non-commercial use).*
 
@@ -13,12 +13,12 @@
 
 ## Why c-remote?
 
-| Capability | c-remote (v3.1.25) | Cloud Remote Tools | RDP / VNC |
+| Capability | c-remote (v3.1.31) | Cloud Remote Tools | RDP / VNC |
 |---|---|---|---|
 | **Windows binary size** | **< 1 MB (~930 KB)** native portable EXE | 6–70 MB | OS built-in / 3rd-party |
 | **Screen, audio & file routing** | **Strict Zero-Relay P2P** (LAN/VPN → UDP P2P) | Often relayed via cloud servers | Direct (needs public IP / VPN) |
 | **Server data visibility** | **Zero-Content** (0 bytes of session data) | Vendor relay visibility | Self-managed |
-| **Windows Server & UAC** | Background service + `asInvoker` + `DOMAIN\User` RDP | Licensing limits | Manual firewall/NAT |
+| **Windows Server & UAC** | Background service + `asInvoker` + `DOMAIN\User` RDP + auto firewall | Licensing limits | Manual firewall/NAT |
 | **Headless Linux x64** | **Standalone CLI (no X11/Tk)** + GUI ELF | Requires GUI | Separate SSH |
 | **AI Agents (MCP & LLMs)** | **1-command MCP (9 tools)** + GigaChat, YandexGPT, Ollama | None | None |
 
@@ -26,7 +26,7 @@
 
 ## Quick Start: Connect an AI Agent in 1 Command (MCP)
 
-1. Download and activate **c-remote v3.1.25+** on your operator and remote PCs:
+1. Download and activate **c-remote v3.1.31+** on your operator and remote PCs:
    - Global: https://c-remote.com/download
    - RU: https://c-remote.ru/download
 2. Install **Node.js 22+** on your operator computer.
@@ -45,8 +45,9 @@ npm run mcp -- setup --server https://c-remote.com
 
 ### What happens automatically
 - Generates a local **RSA-3072** keypair on your operator computer (**private key and token never leave your PC**).
-- Auto-configures detected **Claude Code**, **Codex**, and **Antigravity** installations and writes a universal stdio JSON config (`~/.c-remote/mcp-client.json`) for **Kimi** and custom MCP clients.
+- Auto-configures detected **Claude Code**, **Codex**, and **Antigravity** installations (`.cmd`/`.exe`/`.bat` CLI resolvers) and writes a universal stdio JSON config (`~/.c-remote/mcp-client.json`) for **Kimi** and custom MCP clients.
 - On any saved remote PC, opening an ordinary **PIN, trusted-device, or manual P2P connection** automatically approves pending MCP pairing and terminal access — **no manual PEM copying, `configure`, or `pairing.json` transfer required**.
+- `terminal_execute` cleanly decodes mixed **UTF-8 and OEM console output** on Windows without garbled characters.
 
 Verify anytime:
 ```bash
@@ -77,7 +78,7 @@ See [`examples/`](./examples) for ready-to-use configs for **Claude Code**, **Co
 
 ## Built-in Session AI Agent (Sber GigaChat, Yandex Cloud AI, OpenRouter & Ollama)
 
-Inside any remote desktop window (`AI Settings`), you can also pick a model provider in 1 click:
+Inside any remote desktop window (`AI Settings`), you can also run **resumable long-running AI tasks with mid-run guidance** (send clarifications while the agent is working, no 12-step cap) and pick a model provider in 1 click:
 - **OpenRouter / ProxyAPI / VseGPT / DeepSeek** (OpenAI-compatible APIs)
 - **Sber GigaChat (RU API)** — automatic OAuth2 token exchange (`PERS` / `B2B` / `CORP`)
 - **Yandex Cloud AI Studio (YandexGPT)** — `OpenAI-Project` Folder ID + automatic `gpt://<Folder ID>/` prefix
