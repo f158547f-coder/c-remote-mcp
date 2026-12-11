@@ -7,7 +7,7 @@
 
 > **Sub-1 MB native Zero-Relay P2P remote desktop for Windows and Linux** with lossless display, tabbed multi-session UI, multi-monitor selection, WASAPI system audio, resumable files, clipboard recovery, silent SHA-256 auto-updates, automatic Windows Firewall rules, RTT-paced UDP media, **one-command MCP server for AI agents** (Claude Code, Codex, Antigravity, Kimi), and **built-in resumable AI agent** with **Sber GigaChat, Yandex Cloud AI (YandexGPT), OpenRouter & Ollama** support.
 >
-> *This repository contains official public documentation, MCP client configuration templates, and SDK integration examples. The core c-remote client and coordination server are proprietary commercial software (free for personal non-commercial use).*
+> *This repository contains the full MIT-licensed Node.js MCP proxy server implementation ([`mcp-proxy/`](./mcp-proxy)), `Dockerfile`, client configuration templates, and SDK integration examples. The native c-remote desktop agents and coordination server are proprietary software (free for personal non-commercial use).*
 
 ---
 
@@ -30,18 +30,17 @@
    - Global: https://c-remote.com/download
    - RU: https://c-remote.ru/download
 2. Install **Node.js 22+** on your operator computer.
-3. Keep activated **c-remote** open, download the official MCP proxy package (`c-remote-mcp.zip`), extract it, and run:
+3. Clone this repository (or download [`c-remote-mcp.zip`](https://c-remote.com/downloads/c-remote-mcp.zip)), install dependencies, and run setup while the desktop client is open:
 
 ```powershell
 # Global (c-remote.com)
-Invoke-WebRequest https://c-remote.com/downloads/c-remote-mcp.zip -OutFile "$env:USERPROFILE\c-remote-mcp.zip"
-Expand-Archive "$env:USERPROFILE\c-remote-mcp.zip" "C:\c-remote-mcp" -Force
-Set-Location "C:\c-remote-mcp"
+git clone https://github.com/f158547f-coder/c-remote-mcp.git
+Set-Location c-remote-mcp
 npm install
 npm run mcp -- setup --server https://c-remote.com
 ```
 
-*(For the Russian regional portal, replace `https://c-remote.com` with `https://c-remote.ru`.)*
+*(For the Russian regional portal, replace `https://c-remote.com` with `https://c-remote.ru`. You can also build the included [`Dockerfile`](./Dockerfile) with `docker build -t c-remote-mcp .`.)*
 
 ### What happens automatically
 - Generates a local **RSA-3072** keypair on your operator computer (**private key and token never leave your PC**).
@@ -101,4 +100,4 @@ Inside any remote desktop window (`AI Settings`), you can also run **resumable l
 - **Russian Regional Portal:** https://c-remote.ru
 - **Full MCP & AI Agent Guide:** https://c-remote.com/ai-agent · https://c-remote.ru/ai-agent
 - **Zero-Relay Architecture:** https://c-remote.com/technology · https://c-remote.ru/technology
-- **Licensing:** Free for personal non-commercial use. Commercial, MSP, and enterprise On-Premise terms are agreed directly. Documentation & examples in this repo are MIT-licensed; the c-remote software is proprietary (© 2026 Multipoint LLC / ООО «Мультипоинт»).
+- **Licensing:** Free for personal non-commercial use. Commercial, MSP, and enterprise On-Premise terms are agreed directly. The MCP proxy server implementation (`mcp-proxy/`), `Dockerfile`, documentation, and examples in this repository are MIT-licensed; the native c-remote client and coordination server are proprietary (© 2026 Multipoint LLC / ООО «Мультипоинт»).

@@ -18,6 +18,7 @@
     "service_action"
   ],
   "install": {
+    "repositoryUrl": "https://github.com/f158547f-coder/c-remote-mcp.git",
     "downloadUrl": "https://c-remote.com/downloads/c-remote-mcp.zip",
     "setupCommand": "npm install && npm run mcp -- setup --server https://c-remote.com"
   }

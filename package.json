@@ -1,0 +1,27 @@
+{
+  "name": "c-remote-local-mcp",
+  "version": "3.1.31",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Local signed and encrypted c-remote MCP proxy",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/f158547f-coder/c-remote-mcp"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node mcp-proxy/c-remote-mcp.mjs run",
+    "mcp": "node mcp-proxy/c-remote-mcp.mjs"
+  },
+  "bin": {
+    "c-remote-mcp": "mcp-proxy/c-remote-mcp.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "mqtt": "^5.16.1",
+    "zod": "^4.6.7"
+  }
+}
