@@ -10,9 +10,12 @@ const PKT_PUNCH_ACK = 0x02;
 const PKT_MCP_REQUEST = 0x70;
 const PKT_MCP_RESPONSE = 0x71;
 const PKT_MCP_ACK = 0x72;
+const PKT_MCP_PAIRING_OFFER = 0x73;
+const PKT_MCP_PAIRING_RESULT = 0x74;
 const PKT_BYE = 0xff;
 const PKT_PING = 0x60;
 const PKT_PONG = 0x61;
+const PAIRING_MESSAGE_ID = 0x4d435031;
 const CHUNK_SIZE = 1024;
 const WINDOW_SIZE = 16;
 
@@ -24,6 +27,9 @@ export function topicForPeer(peerId) {
 }
 export function topicForSession(sessionId) {
   return `dm2s/${sha256(`deskmesh-sess-v2:${sessionId}`).slice(0, 24)}`;
+}
+export function topicForRelay(sessionId, dir) {
+  return `dm2r/${sha256(`deskmesh-rly-v2:${sessionId}`).slice(0, 24)}/${dir}`;
 }
 export function buildDatagram(type, messageId, index, total, payload = Buffer.alloc(0)) {
   const header = Buffer.alloc(HEADER_SIZE);
@@ -63,11 +69,82 @@ function devicePublicKey(value) {
   if (!modulus || !exponent) throw new Error('Unsupported device public key format.');
   return crypto.createPublicKey({ key: { kty: 'RSA', n: Buffer.from(modulus, 'base64').toString('base64url'), e: Buffer.from(exponent, 'base64').toString('base64url') }, format: 'jwk' });
 }
-function localIp() {
+function safeB64(value) {
+  return Buffer.from(String(value || ''), 'utf8').toString('base64url');
+}
+function localIpv4List() {
+  const preferred = [];
+  const fallback = [];
   for (const entries of Object.values(os.networkInterfaces())) {
-    for (const item of entries || []) if (item.family === 'IPv4' && !item.internal) return item.address;
+    for (const item of entries || []) {
+      if (item.family !== 'IPv4' || item.internal) continue;
+      if (item.address.startsWith('169.254.')) fallback.push(item.address);
+      else preferred.push(item.address);
+    }
   }
-  return '127.0.0.1';
+  return [...preferred, ...fallback];
+}
+function localIpv4Candidates() {
+  const list = localIpv4List();
+  return list.length ? list.join(';') : '127.0.0.1';
+}
+function localIp() {
+  return localIpv4List()[0] || '127.0.0.1';
+}
+export function detectVpnAndPhysicalIpv4(interfaces = os.networkInterfaces()) {
+  const vpnAdapters = [];
+  const physicalIps = [];
+  for (const [name, entries] of Object.entries(interfaces || {})) {
+    for (const item of entries || []) {
+      if (!item || item.internal || item.family !== 'IPv4') continue;
+      if (!item.address || item.address.startsWith('127.') || item.address.startsWith('169.254.')) continue;
+      const mac = String(item.mac || '').toLowerCase();
+      const isZeroMac = !mac || mac === '00:00:00:00:00:00';
+      const isVpnName = /\b(tun|tap|wg|vpn|wintun|sing|amnezia|tailscale|zerotier|openvpn|wireguard|nordlynx|warp|utun|ppp)\b|solavpn|dyervpn|vanya|hiddify|clash|mihomo|nekoray|nekobox|v2ray|xray|outline|singbox|proton|mullvad|surfshark|expressvpn|kaspersky|adguard/i.test(name);
+      const isVirtualNonVpn = /^00:15:5d:/i.test(mac)
+        || /vethernet|hyper-v|wsl|docker|vmware|virtualbox|vbox|loopback|bluetooth|hamachi|radmin|npcap/i.test(name);
+      if ((isZeroMac && !isVirtualNonVpn) || isVpnName) {
+        vpnAdapters.push(`${name}:${item.address}`);
+      } else if (!isZeroMac && !isVirtualNonVpn) {
+        physicalIps.push(item.address);
+      }
+    }
+  }
+  return {
+    hasVpn: vpnAdapters.length > 0,
+    physicalIp: physicalIps[0] || '',
+    vpnFingerprint: vpnAdapters.sort().join('|'),
+  };
+}
+let vpnFallbackCache = { fingerprint: '', until: 0 };
+function isVpnP2pFailure(error) {
+  return /Direct UDP hole punching failed|UDP STUN is unavailable/i.test(error?.message || String(error || ''));
+}
+async function runAdaptiveVpnDirect(attempt) {
+  const { hasVpn, physicalIp, vpnFingerprint } = detectVpnAndPhysicalIpv4();
+  if (!hasVpn || !physicalIp) {
+    return await attempt({ bindAddress: '0.0.0.0', punchTimeoutMs: 12000, allowRelay: true });
+  }
+  const useCachedDirect = vpnFallbackCache.fingerprint === vpnFingerprint && Date.now() < vpnFallbackCache.until;
+  if (useCachedDirect) {
+    try {
+      return await attempt({ bindAddress: physicalIp, punchTimeoutMs: 10000, allowRelay: false });
+    } catch (error) {
+      if (!isVpnP2pFailure(error)) throw error;
+      vpnFallbackCache = { fingerprint: '', until: 0 };
+      return await attempt({ bindAddress: '0.0.0.0', punchTimeoutMs: 12000, allowRelay: true });
+    }
+  }
+  try {
+    const result = await attempt({ bindAddress: '0.0.0.0', punchTimeoutMs: 4500, allowRelay: false });
+    vpnFallbackCache = { fingerprint: '', until: 0 };
+    return result;
+  } catch (error) {
+    if (!isVpnP2pFailure(error)) throw error;
+    const result = await attempt({ bindAddress: physicalIp, punchTimeoutMs: 12000, allowRelay: true });
+    vpnFallbackCache = { fingerprint: vpnFingerprint, until: Date.now() + 120000 };
+    return result;
+  }
 }
 function send(socket, packet, port, address) {
   return new Promise((resolve, reject) => socket.send(packet, port, address, (error) => error ? reject(error) : resolve()));
@@ -328,18 +405,170 @@ async function openSignal(saved, network, sessionTopic) {
   }
 }
 
-export async function connectDirectDevice(saved, device, privateKey) {
-  if (!device?.peerId || !device?.publicKey) throw new Error('The device lacks P2P addressing or an E2EE public key.');
+export class RelayTransport {
+  constructor(mqttClient, sendTopic, recvTopic, sessionKey) {
+    this.isRelay = true;
+    this.mqtt = mqttClient;
+    this.sendTopic = sendTopic;
+    this.recvTopic = recvTopic;
+    this.sessionKey = sessionKey;
+    this.chunkSize = 16384;
+    this.windowSize = 8;
+    this.queue = [];
+    this.deferredFrames = [];
+    this.waiters = [];
+    this.closed = false;
+    this.failure = null;
+    this.onMessage = (topic, encrypted) => {
+      if (this.closed || topic !== recvTopic) return;
+      let packet;
+      try { packet = unprotectPacket(encrypted, sessionKey); } catch { return; }
+      const waiter = this.waiters.shift();
+      if (waiter) { clearTimeout(waiter.timer); waiter.resolve(packet); }
+      else if (this.queue.length < 256) this.queue.push(packet);
+    };
+    this.onError = (error) => {
+      this.failure = error;
+      for (const waiter of this.waiters.splice(0)) { clearTimeout(waiter.timer); waiter.resolve(null); }
+    };
+    mqttClient.on('message', this.onMessage);
+    mqttClient.on('error', this.onError);
+  }
+  async sendPacket(raw) {
+    if (this.failure) throw this.failure;
+    if (this.closed) return;
+    await this.mqtt.publishAsync(this.sendTopic, protectPacket(raw, this.sessionKey));
+  }
+  receivePacket(timeoutMs = 1500) {
+    if (this.queue.length) return Promise.resolve(this.queue.shift());
+    if (this.failure) return Promise.reject(this.failure);
+    if (this.closed) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) this.waiters.splice(index, 1);
+        resolve(null);
+      }, timeoutMs);
+      this.waiters.push(waiter);
+    });
+  }
+  async sendFrame(type, messageId, data, timeoutMs = 130000) {
+    const total = Math.max(1, Math.ceil(data.length / this.chunkSize));
+    if (total > 24576) throw new Error('MCP payload exceeds 25 MiB.');
+    const acknowledged = new Set();
+    let next = 0;
+    const sendIndex = async (index) => {
+      const offset = index * this.chunkSize;
+      const payload = total === 1 ? data : data.subarray(offset, Math.min(offset + this.chunkSize, data.length));
+      await this.sendPacket(buildDatagram(type, messageId, index, total, payload));
+    };
+    for (; next < Math.min(this.windowSize, total); next++) await sendIndex(next);
+    const deadline = Date.now() + timeoutMs;
+    let retryAt = Date.now() + 1200;
+    while (acknowledged.size < total && Date.now() < deadline) {
+      const raw = await this.receivePacket(Math.min(500, Math.max(1, deadline - Date.now())));
+      if (raw) {
+        const packet = parseDatagram(raw);
+        if (packet?.messageId === messageId && packet.type === PKT_MCP_ACK && packet.index < total) {
+          acknowledged.add(packet.index);
+          if (next < total) await sendIndex(next++);
+        } else if (packet && [PKT_MCP_REQUEST, PKT_MCP_RESPONSE].includes(packet.type)) {
+          await this.sendPacket(buildDatagram(PKT_MCP_ACK, packet.messageId, packet.index, packet.total));
+          if (this.deferredFrames.length < 256) this.deferredFrames.push(raw);
+        }
+      }
+      if (Date.now() >= retryAt) {
+        for (let index = 0; index < next; index++) if (!acknowledged.has(index)) await sendIndex(index);
+        retryAt = Date.now() + 1200;
+      }
+    }
+    if (acknowledged.size !== total) throw new Error('MCP E2E-relay ACK timeout.');
+  }
+  async receiveFrame(expectedType, timeoutMs = 130000) {
+    const frames = new Map();
+    const deadline = Date.now() + timeoutMs;
+    while (!this.closed && Date.now() < deadline) {
+      const raw = this.deferredFrames.length
+        ? this.deferredFrames.shift()
+        : await this.receivePacket(Math.min(1000, Math.max(1, deadline - Date.now())));
+      if (!raw) continue;
+      const packet = parseDatagram(raw);
+      if (!packet) continue;
+      if (packet.type === PKT_BYE) return null;
+      if (packet.type === PKT_PING) { await this.sendPacket(buildDatagram(PKT_PONG, packet.messageId, 0, 1)); continue; }
+      if (packet.type !== expectedType || packet.total < 1 || packet.total > 24576 || packet.index >= packet.total) continue;
+      await this.sendPacket(buildDatagram(PKT_MCP_ACK, packet.messageId, packet.index, packet.total));
+      let frame = frames.get(packet.messageId);
+      if (!frame) {
+        if (frames.size >= 8) frames.delete(frames.keys().next().value);
+        frame = { total: packet.total, chunks: new Array(packet.total), received: 0 };
+        frames.set(packet.messageId, frame);
+      }
+      if (frame.total !== packet.total) continue;
+      if (!frame.chunks[packet.index]) { frame.chunks[packet.index] = packet.payload; frame.received++; }
+      if (frame.received === frame.total) {
+        const data = Buffer.concat(frame.chunks);
+        if (data.length > 25 * 1024 * 1024) throw new Error('MCP payload exceeds 25 MiB.');
+        return { messageId: packet.messageId, data };
+      }
+    }
+    if (this.failure) throw this.failure;
+    throw new Error('MCP E2E-relay response timeout.');
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.deferredFrames.length = 0;
+    this.mqtt.off('message', this.onMessage);
+    this.mqtt.off('error', this.onError);
+    for (const waiter of this.waiters.splice(0)) { clearTimeout(waiter.timer); waiter.resolve(null); }
+    this.mqtt.endAsync().catch(() => {});
+  }
+}
+
+async function openLastResortRelay(signal, sessionTopic, sessionId, sessionKey, waitMs = 28000) {
+  let ready = false;
+  const onMsg = (topic, payload) => {
+    if (topic === sessionTopic && payload.toString('utf8') === `RELAY_READY|${sessionId}`) ready = true;
+  };
+  signal.on('message', onMsg);
+  try {
+    const recvTopic = topicForRelay(sessionId, 'h2c');
+    const sendTopic = topicForRelay(sessionId, 'c2h');
+    const granted = await signal.subscribeAsync(recvTopic);
+    if (granted.some((item) => item.qos === 128)) throw new Error('MCP E2E-relay subscription rejected by server.');
+    const deadline = Date.now() + waitMs;
+    let nextSend = 0;
+    while (!ready && Date.now() < deadline) {
+      if (Date.now() >= nextSend) {
+        await signal.publishAsync(sessionTopic, `RELAY_START|${sessionId}`);
+        nextSend = Date.now() + 1500;
+      }
+      await delay(80);
+    }
+    if (!ready) throw new Error('Direct P2P failed and last-resort E2E relay was not confirmed (update remote PC to v3.1.48).');
+    return new RelayTransport(signal, sendTopic, recvTopic, sessionKey);
+  } finally {
+    signal.off('message', onMsg);
+  }
+}
+
+async function connectDirectDeviceOnce(saved, device, privateKey, { bindAddress = '0.0.0.0', punchTimeoutMs = 12000, allowRelay = false } = {}) {
   const network = await networkConfig(saved);
   const socket = dgram.createSocket('udp4');
-  await new Promise((resolve, reject) => { socket.once('error', reject); socket.bind(0, '0.0.0.0', resolve); });
+  await new Promise((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(0, bindAddress, () => { socket.off('error', reject); resolve(); });
+  });
   let signal = null;
   let transport = null;
+  let relayOwnedSignal = false;
   try {
     const nat = await discoverNat(socket, network.stun);
     const sessionId = crypto.randomBytes(8).toString('hex');
     const sessionKey = crypto.randomBytes(64);
-    const lanIp = localIp();
+    const lanIp = bindAddress && bindAddress !== '0.0.0.0' ? bindAddress : localIp();
     const lanPort = socket.address().port;
     const wrappedKey = crypto.publicEncrypt({ key: devicePublicKey(device.publicKey), oaepHash: 'sha256' }, sessionKey).toString('base64');
     const rendezvous = { sessionId, keyId: saved.enrollmentId, deviceId: device.id, externalIp: nat.externalIp, externalPort: nat.externalPort,
@@ -360,30 +589,175 @@ export async function connectDirectDevice(saved, device, privateKey) {
       if (Date.now() - lastKnock > 5000) { await signal.publishAsync(topicForPeer(device.peerId), knock); lastKnock = Date.now(); }
       await delay(100);
     }
-    await signal.endAsync(); signal = null;
     if (!accept) throw new Error('MCP rendezvous timed out.');
     if (accept.startsWith('REJECT|')) throw new Error(accept.slice(7));
     const parts = accept.split('|');
     if (parts.length < 10) throw new Error('Invalid MCP ACCEPT response.');
-    const peer = await punchUdpHole(socket, punchTargets(parts), sessionId);
-    transport = new DirectTransport(socket, peer, sessionKey);
-    return transport;
+    try {
+      const peer = await punchUdpHole(socket, punchTargets(parts), sessionId, punchTimeoutMs);
+      await signal.endAsync().catch(() => {}); signal = null;
+      transport = new DirectTransport(socket, peer, sessionKey);
+      return transport;
+    } catch (punchError) {
+      if (!allowRelay) throw punchError;
+      transport = await openLastResortRelay(signal, sessionTopic, sessionId, sessionKey, 28000);
+      relayOwnedSignal = true;
+      try { socket.close(); } catch {}
+      return transport;
+    }
   } catch (cause) {
-    if (signal) await signal.endAsync().catch(() => {});
+    if (signal && !relayOwnedSignal) await signal.endAsync().catch(() => {});
     if (!transport) try { socket.close(); } catch {}
     throw cause;
   }
 }
 
-export async function executeDirect(saved, device, privateKey, envelope, timeoutMs = 130000) {
-  const transport = await connectDirectDevice(saved, device, privateKey);
+export async function connectDirectDevice(saved, device, privateKey) {
+  if (!device?.peerId || !device?.publicKey) throw new Error('The device lacks P2P addressing or an E2EE public key.');
+  return await runAdaptiveVpnDirect((opts) => connectDirectDeviceOnce(saved, device, privateKey, opts));
+}
+
+async function pairDeviceDirectOnce(saved, device, pairing, pin = '', timeoutMs = 90000, { bindAddress = '0.0.0.0', punchTimeoutMs = 12000, allowRelay = false } = {}) {
+  const network = await networkConfig(saved);
+  const socket = dgram.createSocket('udp4');
+  await new Promise((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(0, bindAddress, () => { socket.off('error', reject); resolve(); });
+  });
+  let signal = null;
+  let transport = null;
+  let relayOwnedSignal = false;
   try {
+    const nat = await discoverNat(socket, network.stun);
+    const sessionId = crypto.randomBytes(8).toString('hex');
+    const sessionKey = crypto.randomBytes(64);
+    const lanIp = bindAddress && bindAddress !== '0.0.0.0' ? bindAddress : localIp();
+    const lanPort = socket.address().port;
+    const wrappedKey = crypto.publicEncrypt({ key: devicePublicKey(device.publicKey), oaepHash: 'sha256' }, sessionKey).toString('base64');
+    const clientName = pairing.name || `MCP @ ${os.hostname()}`;
+    const knock = [
+      'KNOCK', sessionId, safeB64(clientName),
+      pin ? sha256(String(pin)) : '',
+      nat.externalIp, nat.externalPort, nat.stride, lanIp, lanPort,
+      wrappedKey, '', '', localIpv4Candidates(), '', '', '',
+      pairing.id, pairing.keyId, safeB64(pairing.publicKey), safeB64(clientName),
+      pairing.allowControl ? '1' : '0',
+    ].join('|');
+    const sessionTopic = topicForSession(sessionId);
+    signal = await openSignal(saved, network, sessionTopic);
+    let accept;
+    signal.on('message', (topic, payload) => {
+      if (topic !== sessionTopic) return;
+      const text = payload.toString('utf8');
+      if (text.startsWith('ACCEPT|') || text.startsWith('REJECT|')) accept = text;
+    });
+    const peerTopic = topicForPeer(device.peerId);
+    await signal.publishAsync(peerTopic, knock);
+    const retryOffsetsMs = [3000, 14000, 34000, 59000];
+    let retryIndex = 0;
+    const startedAt = Date.now();
+    const replyDeadline = startedAt + timeoutMs;
+    while (!accept && Date.now() < replyDeadline) {
+      const elapsed = Date.now() - startedAt;
+      if (retryIndex < retryOffsetsMs.length && elapsed >= retryOffsetsMs[retryIndex]) {
+        retryIndex += 1;
+        await signal.publishAsync(peerTopic, knock);
+      }
+      await delay(150);
+    }
+    if (!accept) throw new Error('Device did not respond to direct pairing KNOCK.');
+    if (accept.startsWith('REJECT|')) throw new Error(accept.slice(7));
+    const parts = accept.split('|');
+    if (parts.length < 7) throw new Error('Invalid pairing ACCEPT response.');
+    try {
+      const peer = await punchUdpHole(socket, punchTargets(parts), sessionId, punchTimeoutMs);
+      await signal.endAsync().catch(() => {}); signal = null;
+      transport = new DirectTransport(socket, peer, sessionKey);
+    } catch (punchError) {
+      if (!allowRelay) throw punchError;
+      transport = await openLastResortRelay(signal, sessionTopic, sessionId, sessionKey, 28000);
+      relayOwnedSignal = true;
+      try { socket.close(); } catch {}
+    }
+    const offerBuf = Buffer.from(JSON.stringify({
+      format: 'c-remote-mcp-direct-pairing-v1',
+      id: pairing.id,
+      keyId: pairing.keyId,
+      publicKey: pairing.publicKey,
+      name: pairing.name,
+      allowControl: Boolean(pairing.allowControl),
+    }), 'utf8');
+    const offerPacket = buildDatagram(PKT_MCP_PAIRING_OFFER, PAIRING_MESSAGE_ID, 0, 1, offerBuf);
+    const offerDeadline = Date.now() + 20000;
+    while (Date.now() < offerDeadline) {
+      await transport.sendPacket(offerPacket);
+      const retryUntil = Date.now() + 600;
+      while (Date.now() < retryUntil && Date.now() < offerDeadline) {
+        const raw = await transport.receivePacket(150);
+        if (!raw) continue;
+        const parsed = parseDatagram(raw);
+        if (!parsed) continue;
+        if (parsed.type === PKT_PING) {
+          await transport.sendPacket(buildDatagram(PKT_PONG, parsed.messageId, 0, 1));
+          continue;
+        }
+        if (parsed.type === PKT_MCP_PAIRING_RESULT && parsed.messageId === PAIRING_MESSAGE_ID && parsed.payload.length === 1) {
+          if (parsed.payload[0] === 1) return { ok: true };
+          throw new Error('Remote computer rejected the MCP pairing offer.');
+        }
+      }
+    }
+    throw new Error('Remote computer did not confirm direct MCP pairing within 20 seconds.');
+  } finally {
+    if (signal && !relayOwnedSignal) await signal.endAsync().catch(() => {});
+    if (transport) {
+      await transport.sendPacket(buildDatagram(PKT_BYE, 0, 0, 1)).catch(() => {});
+      transport.close();
+    } else {
+      try { socket.close(); } catch {}
+    }
+  }
+}
+
+export async function pairDeviceDirect(saved, device, pairing, pin = '', timeoutMs = 90000) {
+  if (!device?.peerId || !device?.publicKey) throw new Error('The device lacks P2P addressing or an E2EE public key.');
+  if (!pairing?.id || !pairing?.keyId || !pairing?.publicKey) throw new Error('Invalid pairing descriptor.');
+  return await runAdaptiveVpnDirect((opts) => pairDeviceDirectOnce(saved, device, pairing, pin, timeoutMs, opts));
+}
+
+export async function executeDirect(saved, device, privateKey, envelope, timeoutMs = 130000, { signal = null } = {}) {
+  if (signal?.aborted) throw new Error('Request aborted.');
+  let transport;
+  const retryDeadline = Date.now() + 40000;
+  while (true) {
+    if (signal?.aborted) throw new Error('Request aborted.');
+    try {
+      transport = await connectDirectDevice(saved, device, privateKey);
+      break;
+    } catch (cause) {
+      if (signal?.aborted) throw new Error('Request aborted.');
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      if (/MCP отключён политикой лицензии|MCP is disabled by license policy/i.test(msg) && Date.now() + 4000 < retryDeadline) {
+        await delay(4000);
+        continue;
+      }
+      throw cause;
+    }
+  }
+  const onAbort = () => {
+    try { transport?.close(); } catch {}
+  };
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+  try {
+    if (signal?.aborted) throw new Error('Request aborted.');
     const messageId = crypto.randomBytes(4).readUInt32BE(0) & 0x7fffffff;
     await transport.sendFrame(PKT_MCP_REQUEST, messageId, Buffer.from(JSON.stringify(envelope), 'utf8'), timeoutMs);
     const response = await transport.receiveFrame(PKT_MCP_RESPONSE, timeoutMs);
+    if (signal?.aborted) throw new Error('Request aborted.');
     if (!response || response.messageId !== messageId) throw new Error('MCP direct session closed before the result arrived.');
     return JSON.parse(response.data.toString('utf8'));
   } finally {
+    signal?.removeEventListener?.('abort', onAbort);
     await transport.sendPacket(buildDatagram(PKT_BYE, 0, 0, 1)).catch(() => {});
     transport.close();
   }

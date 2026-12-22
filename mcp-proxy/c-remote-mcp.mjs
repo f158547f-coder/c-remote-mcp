@@ -7,10 +7,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { CallToolRequestSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { executeDirect } from './c-remote-p2p.mjs';
 
-const VERSION = '3.1.31';
+let _p2pModulePromise = null;
+async function getP2pModule() {
+  if (!_p2pModulePromise) _p2pModulePromise = import('./c-remote-p2p.mjs');
+  return _p2pModulePromise;
+}
+
+const VERSION = '3.1.48';
 const UPDATE_FILES = ['README.txt', 'mcp-proxy/c-remote-mcp.mjs', 'mcp-proxy/c-remote-p2p.mjs', 'package.json'];
 const baseDir = process.env.C_REMOTE_MCP_HOME || path.join(os.homedir(), '.c-remote');
 const privateKeyPath = path.join(baseDir, 'agent-private.pem');
@@ -35,14 +41,62 @@ function normalizedServer(value) {
   if (server.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(server.hostname)) throw new Error('Use HTTPS, except for a local test server.');
   return server.toString().replace(/\/+$/, '');
 }
-function newerVersion(candidate, current) {
-  const parse = (value) => /^(\d+)\.(\d+)\.(\d+)$/.exec(String(value || ''))?.slice(1).map(Number);
+export function isValidSemver(value) {
+  return /^\d+\.\d+\.\d+$/.test(String(value || ''));
+}
+export function newerVersion(candidate, current) {
+  if (!isValidSemver(candidate) || !isValidSemver(current)) return false;
+  const parse = (value) => value.split('.').map(Number);
   const next = parse(candidate), installed = parse(current);
-  if (!next || !installed) return false;
   for (let index = 0; index < 3; index++) {
     if (next[index] !== installed[index]) return next[index] > installed[index];
   }
   return false;
+}
+function backupDirForInstall(installDir) {
+  return path.join(installDir, '.c-remote-update-backup');
+}
+function atomicWriteFile(destination, contentOrPath) {
+  const dir = path.dirname(destination);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}-${path.basename(destination)}`);
+  try {
+    if (Buffer.isBuffer(contentOrPath)) {
+      fs.writeFileSync(tmpPath, contentOrPath);
+    } else {
+      fs.copyFileSync(contentOrPath, tmpPath);
+    }
+    try {
+      fs.renameSync(tmpPath, destination);
+    } catch {
+      fs.copyFileSync(tmpPath, destination);
+    }
+  } finally {
+    try { if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true }); } catch {}
+  }
+}
+export function recoverIncompleteUpdate(installDir) {
+  const backupDir = backupDirForInstall(installDir);
+  if (!fs.existsSync(backupDir)) return false;
+  const committedFlag = path.join(backupDir, 'committed.flag');
+  const backupMeta = readJson(path.join(backupDir, 'backup.json'), null);
+  let restored = false;
+  try {
+    if (!fs.existsSync(committedFlag) && backupMeta && Array.isArray(backupMeta.files)) {
+      for (const name of [...backupMeta.files].reverse()) {
+        const src = path.join(backupDir, 'files', name);
+        if (fs.existsSync(src)) {
+          atomicWriteFile(path.join(installDir, name), src);
+          restored = true;
+        } else if (Array.isArray(backupMeta.absentFiles) && backupMeta.absentFiles.includes(name)) {
+          fs.rmSync(path.join(installDir, name), { force: true });
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(backupDir, { recursive: true, force: true });
+  }
+  return restored;
 }
 async function updatePayload(serverUrl, descriptor) {
   if (!UPDATE_FILES.includes(descriptor?.path) || descriptor?.url !== `/downloads/mcp/${descriptor.path}`) throw new Error('MCP update manifest contains an unexpected file path.');
@@ -52,17 +106,22 @@ async function updatePayload(serverUrl, descriptor) {
   if (content.length > 2 * 1024 * 1024 || content.length !== descriptor.size || sha256(content) !== descriptor.sha256) throw new Error(`MCP update integrity check failed for ${descriptor.path}.`);
   return content;
 }
-async function maybeSelfUpdate(command) {
-  if (!['setup', 'init', 'run', 'doctor'].includes(command) || process.env.C_REMOTE_MCP_DISABLE_UPDATE === '1' || process.env.C_REMOTE_MCP_UPDATED === '1') return null;
-  const saved = readJson(configPath);
-  const configured = option('--server', saved.serverUrl || '');
+export async function maybeSelfUpdate(command, options = {}) {
+  const installDir = options.installDir || path.resolve(path.dirname(process.argv[1] || '.'), '..');
+  recoverIncompleteUpdate(installDir);
+  const envDisable = options.ignoreEnvDisable ? false : (process.env.C_REMOTE_MCP_DISABLE_UPDATE === '1' || process.env.C_REMOTE_MCP_UPDATED === '1');
+  if (!['setup', 'init', 'run', 'doctor'].includes(command) || envDisable) return null;
+  const localBaseDir = options.baseDir || baseDir;
+  const saved = readJson(path.join(localBaseDir, 'mcp-proxy.json'));
+  const configured = options.serverUrl || option('--server', saved.serverUrl || '');
   if (!configured) return null;
   const serverUrl = normalizedServer(configured);
-  const cachePath = path.join(baseDir, 'mcp-update-check.json');
+  const cachePath = path.join(localBaseDir, 'mcp-update-check.json');
   const cache = readJson(cachePath);
-  if (cache.server === serverUrl && cache.version === VERSION && Date.now() - Number(cache.checkedAt || 0) < 6 * 60 * 60_000) return null;
+  if (!options.bypassCache && cache.server === serverUrl && cache.version === VERSION && Date.now() - Number(cache.checkedAt || 0) < 6 * 60 * 60_000) return null;
   const manifest = await requestJson(serverUrl, '/downloads/c-remote-mcp.json', { timeout: 5000 });
   if (manifest?.product !== 'c-remote-local-mcp' || !Array.isArray(manifest.files) || manifest.files.length !== UPDATE_FILES.length) throw new Error('Invalid MCP update manifest.');
+  if (!isValidSemver(manifest.version)) throw new Error(`Invalid MCP manifest version: ${String(manifest.version || '')}`);
   if (!newerVersion(manifest.version, VERSION)) {
     writePrivate(cachePath, JSON.stringify({ server: serverUrl, version: VERSION, checkedAt: Date.now() }));
     return null;
@@ -71,34 +130,49 @@ async function maybeSelfUpdate(command) {
   if (JSON.stringify(paths) !== JSON.stringify([...UPDATE_FILES].sort())) throw new Error('MCP update manifest does not contain the exact payload set.');
   const payloads = new Map();
   for (const descriptor of manifest.files) payloads.set(descriptor.path, await updatePayload(serverUrl, descriptor));
-  const installDir = path.resolve(path.dirname(process.argv[1]), '..');
   const staging = path.join(installDir, `.c-remote-update-${process.pid}-${crypto.randomBytes(5).toString('hex')}`);
-  const previous = new Map(), applied = [];
+  const backupDir = backupDirForInstall(installDir);
+  fs.rmSync(backupDir, { recursive: true, force: true });
+  const applied = [];
   try {
     for (const name of UPDATE_FILES) {
       const destination = path.join(staging, name);
       fs.mkdirSync(path.dirname(destination), { recursive: true });
       fs.writeFileSync(destination, payloads.get(name));
     }
+    fs.mkdirSync(backupDir, { recursive: true });
+    const absentFiles = [];
     for (const name of UPDATE_FILES) {
-      const destination = path.join(installDir, name);
-      if (!fs.existsSync(destination)) throw new Error(`MCP installation is incomplete: ${name}`);
-      previous.set(name, fs.readFileSync(destination));
+      const existing = path.join(installDir, name);
+      if (!fs.existsSync(existing)) {
+        // Documentation file README.txt may be absent in git-repo runs; keep backups strict for code & package.json.
+        if (name === 'README.txt') { absentFiles.push(name); continue; }
+        throw new Error(`MCP installation is incomplete: ${name}`);
+      }
+      const backupCopy = path.join(backupDir, 'files', name);
+      fs.mkdirSync(path.dirname(backupCopy), { recursive: true });
+      fs.copyFileSync(existing, backupCopy);
     }
+    fs.writeFileSync(path.join(backupDir, 'backup.json'), JSON.stringify({ fromVersion: VERSION, toVersion: manifest.version, files: UPDATE_FILES, absentFiles }));
     // package.json is the commit marker and is deliberately replaced last.
-    for (const name of UPDATE_FILES) {
-      const destination = path.join(installDir, name);
-      fs.copyFileSync(path.join(staging, name), destination);
+    for (let i = 0; i < UPDATE_FILES.length; i++) {
+      const name = UPDATE_FILES[i];
+      if (typeof options.onBeforeApplyFile === 'function') options.onBeforeApplyFile(name, i);
+      atomicWriteFile(path.join(installDir, name), path.join(staging, name));
       applied.push(name);
     }
+    fs.writeFileSync(path.join(backupDir, 'committed.flag'), manifest.version);
+    writePrivate(cachePath, JSON.stringify({ server: serverUrl, version: manifest.version, checkedAt: Date.now() }));
   } catch (cause) {
-    for (const name of applied.reverse()) {
-      try { fs.writeFileSync(path.join(installDir, name), previous.get(name)); } catch { /* Preserve the original failure. */ }
-    }
+    recoverIncompleteUpdate(installDir);
     throw cause;
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
+    if (fs.existsSync(path.join(backupDir, 'committed.flag'))) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
   }
+  if (options.skipRestart) return 0;
   console.error(`c-remote MCP updated from ${VERSION} to ${manifest.version}; restarting the requested command.`);
   const exitCode = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
@@ -111,12 +185,14 @@ async function maybeSelfUpdate(command) {
 }
 const AGENT_INSTRUCTIONS = `You are the administrator of the computers available through c-remote. Work autonomously until the requested result is verified.
 1. For a computer name such as "2monit", call list_devices and match name case-insensitively. Every tool's deviceId accepts the exact computer name, 9-digit peer ID, or UUID. Never ask the user to copy a UUID.
-2. Use system_snapshot to identify the OS and current state. Use terminal_execute for installation, removal, files, networking, cleanup, Defender/package-manager operations and diagnostics. Terminal is faster and more reliable than GUI automation.
-3. Every changing terminal command requires confirmed=true. Check exitCode, output and timeout. Then run a separate read-only command or system_snapshot to prove the file, package, service, network or Defender state actually changed. Never report success merely because a command was sent.
-4. For a long scan, update, installation or cleanup, call terminal_execute with wait=false and a suitable timeoutSeconds. Save the returned jobId, poll terminal_status until done, then verify the outcome. Use terminal_stop only when the user requested cancellation or the operation must be stopped for safety.
-5. Before network, security or destructive changes, capture current state and preserve a practical rollback. Never delete broad directories, disable protection or change routes blindly. Remove only identified junk and report exactly what was changed.
-6. Use screengraph_snapshot and stable elementIds for GUI-only actions, never guessed coordinates. Use desktop_screenshot for visual verification. After a GUI action, take a new snapshot or screenshot.
-7. After a timeout or disconnect, first determine whether the operation already completed. Do not blindly repeat irreversible actions. If access is denied, report the exact local permission or pairing state that is missing.`;
+2. When given a 9-digit peer ID (and optional PIN) for a computer that is not yet in list_devices or has locallyApproved=false, call connect_device(peerId, pin) first. The PIN never goes to the server; it authorizes the agent directly over encrypted P2P.
+3. Use system_snapshot to identify the OS and current state. Use terminal_execute for installation, removal, files, networking, cleanup, Defender/package-manager operations and diagnostics. Terminal is faster and more reliable than GUI automation.
+4. Every changing terminal command requires confirmed=true. Check exitCode, output and timeout. Then run a separate read-only command or system_snapshot to prove the file, package, service, network or Defender state actually changed. Never report success merely because a command was sent.
+5. For a long scan, update, installation or cleanup, call terminal_execute with wait=false and a suitable timeoutSeconds. Save the returned jobId, poll terminal_status until done, then verify the outcome. Use terminal_stop only when the user requested cancellation or the operation must be stopped for safety.
+6. Before network, security or destructive changes, capture current state and preserve a practical rollback. Never delete broad directories, disable protection or change routes blindly. Remove only identified junk and report exactly what was changed.
+7. Use screengraph_snapshot and stable elementIds for GUI-only actions, never guessed coordinates. Use desktop_screenshot for visual verification. After a GUI action, take a new snapshot or screenshot.
+8. On Android devices (identified via system_snapshot platform="android"), check permissions/capabilities and agentGuide in system_snapshot first. When privilegeLevel is root or shizuku, you have full Android admin shell (pm install/uninstall/grant/disable-user/enable, am start/force-stop, settings get/put system|secure|global, dumpsys, appops, svc, wm, logcat, input). Use screengraph_snapshot/screengraph_action (Accessibility) to configure any app UI and desktop_screenshot to verify. service_action also accepts Android package names (start/stop/restart) and built-in targets (wifi, bluetooth, reboot, screen, self-grant, accessibility).
+9. After a timeout or disconnect, first determine whether the operation already completed. Do not blindly repeat irreversible actions. If access is denied, report the exact local permission or pairing state that is missing.`;
 function ensureKeys() {
   fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
   if (!fs.existsSync(privateKeyPath)) {
@@ -193,28 +269,39 @@ export function openResultEnvelope({ envelope, key, privateKey, devicePublicKey 
   return JSON.parse(plain.toString('utf8'));
 }
 
-async function requestJson(serverUrl, route, options = {}, token = '') {
-  const { timeout = 35_000, ...fetchOptions } = options;
+export async function requestJson(serverUrl, route, options = {}, token = '') {
+  const { timeout = 35_000, signal: outerSignal, ...fetchOptions } = options;
+  const timeoutSignal = AbortSignal.timeout(Number(timeout));
+  const signal = outerSignal
+    ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([timeoutSignal, outerSignal]) : outerSignal)
+    : timeoutSignal;
   const response = await fetch(serverUrl.replace(/\/+$/, '') + route, {
     ...fetchOptions,
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}), ...fetchOptions.headers },
-    signal: AbortSignal.timeout(Number(timeout)),
+    signal,
   });
-  const body = await response.json().catch(() => ({}));
+  const raw = await response.text();
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    if (!response.ok) throw new Error(`c-remote server returned HTTP ${response.status} with non-JSON response.`);
+    throw new Error('c-remote server returned malformed JSON response.');
+  }
   if (!response.ok) throw new Error(body?.error?.message || `c-remote server returned HTTP ${response.status}.`);
   return body;
 }
 async function api(saved, route, options = {}) {
   return requestJson(saved.serverUrl, route, options, saved.token);
 }
-async function deviceList(saved) {
-  return (await api(saved, '/api/mcp/devices')).devices || [];
+async function deviceList(saved, options = {}) {
+  return (await api(saved, '/api/mcp/devices', options)).devices || [];
 }
 
-export async function resolveDevice(saved, reference) {
-  const devices = await deviceList(saved);
+export async function resolveDevice(saved, reference, options = {}) {
   const needle = String(reference || '').trim();
-  if (!needle && devices.length === 1) return devices[0];
+  if (!needle) throw new Error('deviceId is required (exact computer name, 9-digit peer ID, or UUID).');
+  const devices = await deviceList(saved, options);
   const normalized = needle.toLocaleLowerCase();
   const digits = needle.replace(/\s/g, '');
   let matches = devices.filter((item) => [item.id, item.peerId, item.name].some((value) => String(value || '').toLocaleLowerCase() === normalized)
@@ -222,16 +309,36 @@ export async function resolveDevice(saved, reference) {
   if (!matches.length && needle.length >= 3) matches = devices.filter((item) => String(item.name || '').toLocaleLowerCase().includes(normalized));
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) throw new Error(`Several computers match "${needle}": ${matches.map((item) => `${item.name} (${item.peerId})`).join(', ')}. Use the 9-digit ID from list_devices.`);
-  throw new Error(`Computer "${needle || '(not specified)'}" is outside this enrollment. Call list_devices and use its exact name or 9-digit ID.`);
+  throw new Error(`Computer "${needle}" is outside this enrollment. Call list_devices and use its exact name or 9-digit ID.`);
 }
 
-async function callDevice(saved, privateKey, responseKey, type, deviceReference, payload, timeoutMs = 55_000) {
-  const device = await resolveDevice(saved, deviceReference);
+export async function pairDevice(saved, peerId, pin = '', { allowControl = true, force = false, signal = null } = {}) {
+  const digits = String(peerId || '').replace(/\D/g, '');
+  if (!/^\d{9}$/.test(digits)) throw new Error('A 9-digit peer ID is required.');
+  const res = await api(saved, '/api/mcp/devices/pair', {
+    method: 'POST',
+    body: JSON.stringify({ peerId: digits, allowControl, force }),
+    signal,
+  });
+  if (!res.alreadyApproved && res.pairing) {
+    const { pairDeviceDirect } = await getP2pModule();
+    await pairDeviceDirect(saved, res.device, res.pairing, pin);
+  }
+  const devices = await deviceList(saved, { signal });
+  const found = devices.find((item) => item.peerId === digits || item.id === res.device?.id) || res.device;
+  const { publicKey: _publicKey, ...sanitized } = found || {};
+  return { ok: true, alreadyApproved: Boolean(res.alreadyApproved), device: sanitized };
+}
+
+async function callDevice(saved, privateKey, responseKey, type, deviceReference, payload, timeoutMs = 55_000, signal = null) {
+  if (signal?.aborted) throw new Error('Request aborted.');
+  const device = await resolveDevice(saved, deviceReference, { signal });
   if (!device.locallyApproved) throw new Error(`Computer "${device.name}" has not completed its direct PIN-authenticated MCP pairing yet. Wait for setup to finish, then run list_devices again.`);
   if (!device.publicKey) throw new Error('The device has no E2EE public key. Upgrade and reactivate its native agent.');
   const requestId = crypto.randomUUID();
   const { envelope, key } = createCommandEnvelope({ requestId, keyId: saved.enrollmentId, deviceId: device.id, type, payload, devicePublicKey: device.publicKey, responseKey, privateKey });
-  const resultEnvelope = await executeDirect(saved, device, privateKey, envelope, timeoutMs);
+  const { executeDirect } = await getP2pModule();
+  const resultEnvelope = await executeDirect(saved, device, privateKey, envelope, timeoutMs, { signal });
   const result = openResultEnvelope({ envelope: resultEnvelope, key, privateKey, devicePublicKey: device.publicKey });
   if (result?.error) throw new Error(String(result.error));
   return result;
@@ -249,32 +356,47 @@ function loadRuntimeCredentials() {
   return { saved, privateKey, responseKey };
 }
 
-async function run() {
+export function createMcpServer({ saved, privateKey, responseKey, getCredentials = loadRuntimeCredentials, executeDeviceCall = callDevice, fetchDevices = deviceList, pair = pairDevice } = {}) {
+  const resolveCredentials = () => (saved && privateKey && responseKey ? { saved, privateKey, responseKey } : getCredentials());
   const server = new McpServer({ name: 'c-remote-screengraph', version: VERSION }, { instructions: AGENT_INSTRUCTIONS });
-  const deviceId = z.string().min(1).max(160).describe('Exact computer name, 9-digit peer ID, or UUID from list_devices. Names are resolved locally; do not ask the user for a UUID.');
+  const deviceId = z.string().min(1).max(160).refine((value) => value.trim().length > 0, 'deviceId cannot be blank or whitespace.')
+    .describe('Exact computer name, 9-digit peer ID, or UUID from list_devices. Names are resolved locally; do not ask the user for a UUID.');
   server.registerTool('list_devices', {
     title: 'List c-remote devices', description: 'List computers available to this enrollment, including name, 9-digit peer ID, online and local-approval state. Call this first when the user gives a computer name.',
     inputSchema: {}, annotations: { readOnlyHint: true },
-  }, () => guarded(async () => {
-    const { saved } = loadRuntimeCredentials();
-    return text({ devices: await deviceList(saved) });
+  }, (_args, extra) => guarded(async () => {
+    const creds = resolveCredentials();
+    return text({ devices: await fetchDevices(creds.saved, { signal: extra?.signal }) });
+  }));
+  server.registerTool('connect_device', {
+    title: 'Pair a computer by 9-digit ID and PIN',
+    description: 'Add and locally pair a computer by its 9-digit c-remote ID using a PIN (or interactive approval on the remote screen) over direct encrypted P2P. The PIN never leaves this machine for the c-remote server.',
+    inputSchema: {
+      peerId: z.string().min(9).max(32).describe('9-digit peer ID of the remote computer (spaces allowed).'),
+      pin: z.string().max(128).optional().default('').describe('Remote c-remote PIN, if configured.'),
+      force: z.boolean().optional().default(false).describe('Re-run direct P2P pairing even if already approved.'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  }, ({ peerId, pin, force }, extra) => guarded(async () => {
+    const creds = resolveCredentials();
+    return text(await pair(creds.saved, peerId, pin, { force, signal: extra?.signal }));
   }));
   for (const [name, type, title, description] of [
     ['screengraph_snapshot', 'screengraph.snapshot', 'Read semantic ScreenGraph', 'Read windows, controls, roles, names, states and stable elementIds instead of guessing pixel coordinates.'],
     ['system_snapshot', 'system.snapshot', 'Read SystemGraph', 'Read OS, services, processes, CPU, memory, disks and network, including headless servers. Use before and after administration.'],
   ]) {
     server.registerTool(name, { title, description, inputSchema: { deviceId }, annotations: { readOnlyHint: true } },
-      ({ deviceId: id }) => guarded(async () => {
-        const { saved, privateKey, responseKey } = loadRuntimeCredentials();
-        return text(await callDevice(saved, privateKey, responseKey, type, id, {}));
+      ({ deviceId: id }, extra) => guarded(async () => {
+        const creds = resolveCredentials();
+        return text(await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, type, id, {}, 55_000, extra?.signal));
       }));
   }
   server.registerTool('desktop_screenshot', {
     title: 'Capture desktop', description: 'Capture a lossless PNG screenshot through the encrypted native-agent channel. Use for visual verification.',
     inputSchema: { deviceId }, annotations: { readOnlyHint: true },
-  }, ({ deviceId: id }) => guarded(async () => {
-    const { saved, privateKey, responseKey } = loadRuntimeCredentials();
-    const value = await callDevice(saved, privateKey, responseKey, 'screen.capture', id, {});
+  }, ({ deviceId: id }, extra) => guarded(async () => {
+    const creds = resolveCredentials();
+    const value = await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, 'screen.capture', id, {}, 55_000, extra?.signal);
     if (!value?.data) return text('The agent returned no screenshot.', true);
     return { content: [{ type: 'image', data: value.data, mimeType: value.mime || 'image/png' }] };
   }));
@@ -282,48 +404,70 @@ async function run() {
     title: 'Invoke a ScreenGraph element', description: 'Click, type or send a key to a semantic elementId. Re-read ScreenGraph after the action to verify the result.',
     inputSchema: { deviceId, elementId: z.string().min(1).max(500), action: z.enum(['click', 'double_click', 'type', 'key']), text: z.string().max(10000).optional(), key: z.string().max(80).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-  }, (args) => guarded(async () => {
-    const { saved, privateKey, responseKey } = loadRuntimeCredentials();
+  }, (args, extra) => guarded(async () => {
+    const creds = resolveCredentials();
     const { deviceId: id, ...payload } = args;
-    return text(await callDevice(saved, privateKey, responseKey, 'screengraph.action', id, payload));
+    return text(await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, 'screengraph.action', id, payload, 55_000, extra?.signal));
   }));
   server.registerTool('terminal_execute', {
     title: 'Execute or start a remote terminal command',
     description: 'Run cmd.exe or shell and return real output. Use for installs, removal, networking, cleanup, scans and diagnostics. Set wait=false for long tasks; retain jobId and poll terminal_status. timeoutSeconds is 10..3600. On Windows prefer direct commands; for complex PowerShell use powershell -NoProfile -EncodedCommand with UTF-16LE base64.',
     inputSchema: { deviceId, command: z.string().min(1).max(16384), confirmed: z.literal(true), wait: z.boolean().optional().default(true), timeoutSeconds: z.number().int().min(10).max(3600).optional().default(600) },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  }, (args) => guarded(async () => {
-    const { saved, privateKey, responseKey } = loadRuntimeCredentials();
+  }, (args, extra) => guarded(async () => {
+    const creds = resolveCredentials();
     const { deviceId: id, timeoutSeconds, ...rest } = args;
     const payload = { ...rest, timeoutSeconds };
     const wait = payload.wait !== false;
-    return text(await callDevice(saved, privateKey, responseKey, 'system.shell', id, payload, wait ? timeoutSeconds * 1000 + 30_000 : 55_000));
+    return text(await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, 'system.shell', id, payload, wait ? timeoutSeconds * 1000 + 30_000 : 55_000, extra?.signal));
   }));
   server.registerTool('terminal_status', {
     title: 'Read remote terminal job status', description: 'Read running/done state, exitCode, timeout and output for a jobId returned by terminal_execute with wait=false. Poll until done, then verify the resulting system state.',
     inputSchema: { deviceId, jobId: z.string().uuid() }, annotations: { readOnlyHint: true },
-  }, (args) => guarded(async () => {
-    const { saved, privateKey, responseKey } = loadRuntimeCredentials();
+  }, (args, extra) => guarded(async () => {
+    const creds = resolveCredentials();
     const { deviceId: id, ...payload } = args;
-    return text(await callDevice(saved, privateKey, responseKey, 'system.shell.status', id, payload));
+    return text(await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, 'system.shell.status', id, payload, 55_000, extra?.signal));
   }));
   server.registerTool('terminal_stop', {
     title: 'Stop a remote terminal job', description: 'Stop a background terminal job and its child processes. Requires confirmed=true. Use only when cancellation is intended.',
     inputSchema: { deviceId, jobId: z.string().uuid(), confirmed: z.literal(true) }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-  }, (args) => guarded(async () => {
-    const { saved, privateKey, responseKey } = loadRuntimeCredentials();
+  }, (args, extra) => guarded(async () => {
+    const creds = resolveCredentials();
     const { deviceId: id, ...payload } = args;
-    return text(await callDevice(saved, privateKey, responseKey, 'system.shell.stop', id, payload));
+    return text(await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, 'system.shell.stop', id, payload, 55_000, extra?.signal));
   }));
   server.registerTool('service_action', {
     title: 'Change a system service', description: 'Start, stop or restart a named service. Requires confirmed=true. Verify the resulting state with system_snapshot.',
     inputSchema: { deviceId, service: z.string().regex(/^[a-zA-Z0-9_.@-]{1,100}$/), action: z.enum(['start', 'stop', 'restart']), confirmed: z.literal(true) },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  }, (args) => guarded(async () => {
-    const { saved, privateKey, responseKey } = loadRuntimeCredentials();
+  }, (args, extra) => guarded(async () => {
+    const creds = resolveCredentials();
     const { deviceId: id, ...payload } = args;
-    return text(await callDevice(saved, privateKey, responseKey, 'system.service', id, payload));
+    return text(await executeDeviceCall(creds.saved, creds.privateKey, creds.responseKey, 'system.service', id, payload, 55_000, extra?.signal));
   }));
+
+  const sdkCallToolHandler = server.server._requestHandlers?.get('tools/call');
+  server.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const toolName = request?.params?.name;
+    const tool = server._registeredTools?.[toolName];
+    if (!tool) {
+      throw new McpError(ErrorCode.InvalidParams, `Tool ${String(toolName || '')} not found`);
+    }
+    if (!tool.enabled) {
+      throw new McpError(ErrorCode.InvalidParams, `Tool ${String(toolName || '')} disabled`);
+    }
+    if (typeof sdkCallToolHandler === 'function') {
+      return await sdkCallToolHandler(request, extra);
+    }
+    throw new McpError(ErrorCode.InternalError, 'Tool handler not initialized.');
+  });
+
+  return server;
+}
+
+async function run() {
+  const server = createMcpServer({ getCredentials: loadRuntimeCredentials });
   await server.connect(new StdioServerTransport());
   console.error('c-remote local signed MCP proxy ready. Plaintext never leaves this process for the c-remote server.');
 }
@@ -541,6 +685,15 @@ async function doctor() {
   const devices = await deviceList(saved);
   console.log(JSON.stringify({ server: saved.serverUrl, enrollmentId: saved.enrollmentId, devices: devices.map(({ publicKey: _publicKey, ...device }) => device) }, null, 2));
 }
+async function pairCli() {
+  const saved = config();
+  const peerId = option('--peer');
+  if (!peerId) throw new Error('Use --peer <9-digit-id> [--pin <pin>] [--force].');
+  const pin = option('--pin', process.env.C_REMOTE_PAIR_PIN || '');
+  const force = process.argv.includes('--force');
+  const result = await pairDevice(saved, peerId, pin, { force });
+  console.log(JSON.stringify(result, null, 2));
+}
 async function main() {
   const command = process.argv[2] || 'run';
   try {
@@ -552,9 +705,10 @@ async function main() {
   if (command === 'init' || command === 'setup') return setup();
   if (command === 'configure') return configure();
   if (command === 'pairing') return pairing();
+  if (command === 'pair') return pairCli();
   if (command === 'doctor') return doctor();
   if (command === 'run') return run();
-  throw new Error('Commands: setup, init (automatic setup), configure, pairing, doctor, run.');
+  throw new Error('Commands: setup, init (automatic setup), configure, pairing, pair, doctor, run.');
 }
 
 const invoked = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;

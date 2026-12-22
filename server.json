@@ -1,13 +1,14 @@
 {
   "name": "io.c-remote/c-remote-mcp",
   "title": "c-remote MCP Server",
-  "description": "Governed local stdio MCP proxy for c-remote — sub-1 MB Zero-Relay P2P remote desktop for Windows and Linux. Exposes 9 tools (system_snapshot, screengraph_snapshot, desktop_screenshot, screengraph_action, terminal_execute with background jobs, terminal_status, terminal_stop, service_action, list_devices) over direct encrypted P2P.",
-  "version": "3.1.31",
+  "description": "Governed local stdio MCP proxy for c-remote — sub-1 MB P2P-first remote desktop for Windows and Linux with physical-NIC VPN bypass and last-resort E2E encrypted relay fallback. Exposes 10 tools (list_devices, connect_device, system_snapshot, screengraph_snapshot, desktop_screenshot, screengraph_action, terminal_execute with background jobs, terminal_status, terminal_stop, service_action) over signed E2E-encrypted channels.",
+  "version": "3.1.48",
   "homepage": "https://c-remote.com/ai-agent",
   "repository": "https://github.com/f158547f-coder/c-remote-mcp",
   "transport": "stdio",
   "tools": [
     "list_devices",
+    "connect_device",
     "system_snapshot",
     "screengraph_snapshot",
     "desktop_screenshot",
