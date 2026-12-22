@@ -419,18 +419,28 @@ export class RelayTransport {
     this.waiters = [];
     this.closed = false;
     this.failure = null;
+    if (this.mqtt.options) this.mqtt.options.reconnectPeriod = 1500;
+    this.onConnect = () => {
+      if (this.closed) return;
+      this.failure = null;
+      this.mqtt.subscribe(this.recvTopic, () => {});
+    };
     this.onMessage = (topic, encrypted) => {
       if (this.closed || topic !== recvTopic) return;
       let packet;
       try { packet = unprotectPacket(encrypted, sessionKey); } catch { return; }
       const waiter = this.waiters.shift();
       if (waiter) { clearTimeout(waiter.timer); waiter.resolve(packet); }
-      else if (this.queue.length < 256) this.queue.push(packet);
+      else if (this.queue.length < 1024) this.queue.push(packet);
     };
     this.onError = (error) => {
-      this.failure = error;
-      for (const waiter of this.waiters.splice(0)) { clearTimeout(waiter.timer); waiter.resolve(null); }
+      const code = Number(error?.code || 0);
+      if (code === 4 || code === 5 || /Not authorized|Bad username/i.test(String(error?.message || ''))) {
+        this.failure = error;
+        for (const waiter of this.waiters.splice(0)) { clearTimeout(waiter.timer); waiter.resolve(null); }
+      }
     };
+    mqttClient.on('connect', this.onConnect);
     mqttClient.on('message', this.onMessage);
     mqttClient.on('error', this.onError);
   }
@@ -475,7 +485,7 @@ export class RelayTransport {
           if (next < total) await sendIndex(next++);
         } else if (packet && [PKT_MCP_REQUEST, PKT_MCP_RESPONSE].includes(packet.type)) {
           await this.sendPacket(buildDatagram(PKT_MCP_ACK, packet.messageId, packet.index, packet.total));
-          if (this.deferredFrames.length < 256) this.deferredFrames.push(raw);
+          if (this.deferredFrames.length < 1024) this.deferredFrames.push(raw);
         }
       }
       if (Date.now() >= retryAt) {
@@ -520,10 +530,12 @@ export class RelayTransport {
     if (this.closed) return;
     this.closed = true;
     this.deferredFrames.length = 0;
+    if (this.mqtt.options) this.mqtt.options.reconnectPeriod = 0;
+    this.mqtt.off('connect', this.onConnect);
     this.mqtt.off('message', this.onMessage);
     this.mqtt.off('error', this.onError);
     for (const waiter of this.waiters.splice(0)) { clearTimeout(waiter.timer); waiter.resolve(null); }
-    this.mqtt.endAsync().catch(() => {});
+    this.mqtt.endAsync(true).catch(() => {});
   }
 }
 
