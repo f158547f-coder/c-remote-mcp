@@ -2,7 +2,7 @@
 
 [![Website Global](https://img.shields.io/badge/Global-c--remote.com-e11d48?style=flat-square)](https://c-remote.com)
 [![Website RU](https://img.shields.io/badge/RU-c--remote.ru-2563eb?style=flat-square)](https://c-remote.ru)
-[![Release](https://img.shields.io/badge/Release-v3.1.48-10b981?style=flat-square)](https://c-remote.com/download)
+[![Release](https://img.shields.io/badge/Release-v3.1.50-10b981?style=flat-square)](https://c-remote.com/download)
 [![MCP](https://img.shields.io/badge/MCP-10_Tools-6366f1?style=flat-square)](https://c-remote.com/ai-agent)
 [![M8ven Score](https://m8ven.ai/badge/mcp/f158547f-coder/c-remote-mcp)](https://m8ven.ai/mcp/f158547f-coder/c-remote-mcp?s=readme)
 
@@ -14,7 +14,7 @@
 
 ## Why c-remote?
 
-| Capability | c-remote (v3.1.48) | Cloud Remote Tools | RDP / VNC |
+| Capability | c-remote (v3.1.50) | Cloud Remote Tools | RDP / VNC |
 |---|---|---|---|
 | **Windows binary size** | **< 1 MB (~989 KB)** native portable EXE | 6–70 MB | OS built-in / 3rd-party |
 | **Screen, audio & file routing** | **P2P-first** (LAN/VPN → direct UDP P2P + VPN bypass; last-resort E2E encrypted relay only if UDP is blocked) | Often relayed via cloud servers | Direct (needs public IP / VPN) |
@@ -25,14 +25,14 @@
 
 ---
 
-## What's New (v3.1.45–v3.1.48)
+## What's New (v3.1.45–v3.1.50)
 
 - **First-packet physical-NIC VPN bypass** (`IP_UNICAST_IF` / `detectVpnAndPhysicalIpv4`): bypasses VPN TUN adapters automatically for direct UDP hole punching while keeping LAN candidates prioritized ahead of `172.19.x.x` TUN addresses.
 - **Dual-port STUN & Symmetric NAT handling:** uses server-advertised secondary STUN port (`3478/3480`), `|stride| <= 500` prediction, and a 48-port spray phase.
 - **Last-resort E2E encrypted relay fallback:** activates **only** after all direct LAN/VPN/UDP P2P attempts fail (for example, when ISP/DPI drops direct UDP between peers). Both desktop sessions and MCP agents use `AES-256-CBC + HMAC-SHA256` with keys held exclusively on the endpoints.
-- **Faster relay handoff (`v3.1.48`):** clients retry `RELAY_START` every `1.5s` up to `28s`, while the host listens early and cancels UDP punching immediately when relay is requested.
+- **Faster relay handoff (`v3.1.50`):** clients retry `RELAY_START` every `1.5s` up to `28s`, while the host listens early and cancels UDP punching immediately when relay is requested.
 - **1-step `connect_device` MCP tool:** pair a remote computer by 9-digit ID and PIN over direct encrypted P2P — the PIN never leaves your machine for the coordination server.
-- **Resilient MCP self-update (`v3.1.48`):** `maybeSelfUpdate` treats `README.txt` as optional during backup/rollback when running directly from a git clone while keeping strict SHA-256 integrity checks for code and `package.json`.
+- **Resilient MCP self-update (`v3.1.50`):** `maybeSelfUpdate` treats `README.txt` as optional during backup/rollback when running directly from a git clone while keeping strict SHA-256 integrity checks for code and `package.json`.
 
 ---
 

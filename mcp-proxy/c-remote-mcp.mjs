@@ -16,7 +16,7 @@ async function getP2pModule() {
   return _p2pModulePromise;
 }
 
-const VERSION = '3.1.48';
+const VERSION = '3.1.50';
 const UPDATE_FILES = ['README.txt', 'mcp-proxy/c-remote-mcp.mjs', 'mcp-proxy/c-remote-p2p.mjs', 'package.json'];
 const baseDir = process.env.C_REMOTE_MCP_HOME || path.join(os.homedir(), '.c-remote');
 const privateKeyPath = path.join(baseDir, 'agent-private.pem');

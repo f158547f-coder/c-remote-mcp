@@ -187,14 +187,33 @@ async function queryStun(socket, host, port) {
   }
   return null;
 }
-async function discoverNat(socket, servers) {
+async function discoverNat(socket, servers, { checkCrossRegionVpn = false } = {}) {
   let first = null;
+  let second = null;
   for (const server of servers) {
     const result = await queryStun(socket, server.host, server.port).catch(() => null);
     if (!result) continue;
     if (!first) { first = result; continue; }
-    return { externalIp: result.ip, externalPort: result.port, stride: result.port - first.port };
+    second = result;
+    break;
   }
+  // If VPN is hosted on the same IP as our primary STUN node (e.g. DyerVPN on c-remote.ru),
+  // primary STUN bypasses the tunnel while peer UDP goes through the VPN. Probe our own
+  // secondary regional STUN node so we advertise the true VPN external IP:port.
+  if (first && checkCrossRegionVpn) {
+    const primaryHost = String(servers?.[0]?.host || '').toLowerCase();
+    const isGlobal = primaryHost.includes('c-remote.com');
+    const altHost = isGlobal ? 'c-remote.ru' : 'c-remote.com';
+    const altPort1 = isGlobal ? 3478 : 3479;
+    const altPort2 = 3480;
+    const alt1 = await queryStun(socket, altHost, altPort1).catch(() => null);
+    if (alt1 && alt1.ip && alt1.ip !== first.ip) {
+      const alt2 = await queryStun(socket, altHost, altPort2).catch(() => null);
+      if (alt2 && alt2.ip) return { externalIp: alt2.ip, externalPort: alt2.port, stride: alt2.port - alt1.port };
+      return { externalIp: alt1.ip, externalPort: alt1.port, stride: 0 };
+    }
+  }
+  if (first && second) return { externalIp: second.ip, externalPort: second.port, stride: second.port - first.port };
   if (first) return { externalIp: first.ip, externalPort: first.port, stride: 0 };
   throw new Error('UDP STUN is unavailable; direct MCP P2P cannot be established.');
 }
@@ -577,7 +596,7 @@ async function connectDirectDeviceOnce(saved, device, privateKey, { bindAddress 
   let transport = null;
   let relayOwnedSignal = false;
   try {
-    const nat = await discoverNat(socket, network.stun);
+    const nat = await discoverNat(socket, network.stun, { checkCrossRegionVpn: (!bindAddress || bindAddress === '0.0.0.0') && detectVpnAndPhysicalIpv4().vpnActive });
     const sessionId = crypto.randomBytes(8).toString('hex');
     const sessionKey = crypto.randomBytes(64);
     const lanIp = bindAddress && bindAddress !== '0.0.0.0' ? bindAddress : localIp();
@@ -640,7 +659,7 @@ async function pairDeviceDirectOnce(saved, device, pairing, pin = '', timeoutMs 
   let transport = null;
   let relayOwnedSignal = false;
   try {
-    const nat = await discoverNat(socket, network.stun);
+    const nat = await discoverNat(socket, network.stun, { checkCrossRegionVpn: (!bindAddress || bindAddress === '0.0.0.0') && detectVpnAndPhysicalIpv4().vpnActive });
     const sessionId = crypto.randomBytes(8).toString('hex');
     const sessionKey = crypto.randomBytes(64);
     const lanIp = bindAddress && bindAddress !== '0.0.0.0' ? bindAddress : localIp();
